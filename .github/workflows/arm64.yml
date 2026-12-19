@@ -1,0 +1,117 @@
+name: ARM64 prompt logprobs
+on:
+  push:
+    branches: [ci/arm64-prompt-check]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    if: github.repository == 'niansia/vllm'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      VLLM_TARGET_DEVICE: cpu
+      VLLM_CPU_CI_ENV: "1"
+      VLLM_CPU_KVCACHE_SPACE: "1"
+      VLLM_CPU_OMP_THREADS_BIND: nobind
+      VLLM_NO_USAGE_STATS: "1"
+      VLLM_ENABLE_V1_MULTIPROCESSING: "0"
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+      HF_HUB_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      OMP_NUM_THREADS: "2"
+      TORCHINDUCTOR_COMPILE_THREADS: "1"
+      UV_HTTP_TIMEOUT: "120"
+      BASE: cde8b75cbcdb2f8b434468b9b739845c24c6863a
+      BINARY_SOURCE: 9192bb291ca9f67c264152a46458a9dbf97daf48
+      CPU_TEST: tests/v1/worker/cpu/test_cpu_logprob.py
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    steps:
+      - name: Check out the candidate patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out the upstream baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ env.BASE }}
+          path: source
+          fetch-depth: 24
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+      - name: Verify the architecture, source and patch
+        run: |
+          uname -m
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git diff --exit-code "$BINARY_SOURCE" "$BASE" -- csrc cmake CMakeLists.txt rust requirements/cpu.txt vllm/v1/worker/cpu tests/v1/worker/cpu
+          sha256sum ../fix.patch
+          git apply --check ../fix.patch
+          git apply --include="$CPU_TEST" ../fix.patch
+          git diff --stat
+      - name: Install the official ARM CPU wheel and use the checkout's Python sources
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential python3-dev libnuma-dev
+          uv venv --python /usr/bin/python3.12
+          uv pip install --torch-backend cpu --only-binary :all: \
+            'https://wheels.vllm.ai/9192bb291ca9f67c264152a46458a9dbf97daf48/vllm-0.36.0rc1.dev409%2Bg9192bb291.cpu-cp311-abi3-manylinux_2_39_aarch64.whl#sha256=283b98a17d9873d5e29c9500c5b723e614ec506050541f581774e76104dcb2f9' \
+            pytest==9.2.0 pytest-mock pytest-asyncio pytest-forked pytest-rerunfailures pytest-timeout tblib==3.2.2 \
+            transformers==5.27.1 numpy==2.4.6 torchvision==0.29.2+cpu torchaudio==2.11.1+cpu py-cpuinfo ninja
+          for so in "$PWD"/.venv/lib/python3.12/site-packages/vllm/*.so; do
+            ln -s "$so" vllm/
+          done
+          .venv/bin/python - <<'PY'
+          import platform
+          from pathlib import Path
+          import torch
+          from vllm.platforms import current_platform, CpuArchEnum
+          from vllm.triton_utils import HAS_TRITON
+          from vllm.v1.worker.cpu import logprob
+          print(platform.platform(), torch.__version__, logprob.__file__)
+          print("Triton:", HAS_TRITON, "Standalone:", current_platform.uses_standalone_cpu_model_runner())
+          assert platform.machine() == "aarch64"
+          assert current_platform.is_cpu()
+          assert current_platform.get_cpu_architecture() == CpuArchEnum.ARM
+          assert not HAS_TRITON and current_platform.uses_standalone_cpu_model_runner()
+          assert Path(logprob.__file__).resolve() == Path("vllm/v1/worker/cpu/logprob.py").resolve()
+          assert hasattr(torch.ops._C, "get_prompt_logprobs_token_ids_cpu")
+          PY
+      - name: Confirm the expected failure before the fix
+        run: |
+          git diff --exit-code -- vllm/
+          status=0
+          .venv/bin/python -m pytest -q --tb=short --disable-warnings \
+            "${CPU_TEST}::test_cpu_prompt_logprobs_out_of_vocab[raw_logits]" \
+            > "$RUNNER_TEMP/before.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/before.log"
+          test "$status" = 1
+          grep -F 'RuntimeError: index 4 is out of bounds for dimension 1 with size 4' "$RUNNER_TEMP/before.log"
+          echo 'Baseline reproduced the out-of-bounds gather with four logits.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Apply the scoring fix and verify the complete diff
+        id: patch
+        run: |
+          git apply --exclude="$CPU_TEST" ../fix.patch
+          git diff --check
+          git apply --reverse --check ../fix.patch
+          git diff --stat
+      - name: Run the complete standalone CPU logprob module
+        run: |
+          .venv/bin/python -m pytest "$CPU_TEST" -q --tb=short --disable-warnings --junitxml="$RUNNER_TEMP/cpu.xml"
+          .venv/bin/python ../verify.py "$RUNNER_TEMP/cpu.xml" 12
+      - name: Run LLaVA with a real image and chunked prefill
+        if: "!cancelled() && steps.patch.outcome == 'success'"
+        run: |
+          .venv/bin/python -m pytest -q --tb=short --disable-warnings --junitxml="$RUNNER_TEMP/llava.xml" \
+            tests/v1/sample/test_logprobs.py::test_multimodal_oov_prompt_logprobs
+          .venv/bin/python ../verify.py "$RUNNER_TEMP/llava.xml" 1
